@@ -930,7 +930,11 @@ import UIKit
                                          monitoringStartedAt: monitoringStartedAt)
         let blank = SpeedAttributes.ContentState(down: 0, up: 0, sampledAt: date, sampleNumber: 0, alignedRelays: 0)
         let content = snapshot(blank)
-        let alert = AlertConfiguration(title: "灵动网速", body: "预约的网速活动已启动", sound: .default)
+        let alert = AlertConfiguration(
+            title: "灵动网速",
+            body: "预约的网速活动已启动",
+            sound: .named("RelaySilence.caf")
+        )
         let next: Island
         if let request { next = try request(attributes, content, alert, date) }
         else { next = try ReserveOneIslandIntent.schedule(attributes, content, alert, date) }
