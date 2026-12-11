@@ -54,6 +54,10 @@ struct SpeedWidget: Widget {
                 Spacer(minLength: 6)
                 stableText(context.state.sampleNumber.flatMap { $0 > 0 ? "样本 #\($0)" : nil } ?? "样本 —")
                     .font(.caption2).foregroundStyle(IslandPalette.secondary)
+                if #available(iOS 17.0, *), let sessionID = context.attributes.sessionID {
+                    stopButton(sessionID: sessionID, small: true)
+                        .buttonStyle(RelayPressStyle())
+                }
             }
             measures(context)
             Rectangle().fill(IslandPalette.rule).frame(height: 1).accessibilityHidden(true)
@@ -141,15 +145,26 @@ struct SpeedWidget: Widget {
                     RelayPill(title: "刷新")
                 }
             }
+            if let sessionID = context.attributes.sessionID {
+                stopButton(sessionID: sessionID)
+            }
         }
         .buttonStyle(RelayPressStyle())
         .frame(maxWidth: 278)
         .frame(maxWidth: .infinity)
     }
 
+    @available(iOS 17.0, *)
+    private func stopButton(sessionID: UUID, small: Bool = false) -> some View {
+        Button(intent: StopIslandMonitorIntent(sessionID: sessionID)) {
+            RelayPill(title: "停止监控", small: small)
+        }
+    }
+
     private func unavailable(_ context: ActivityViewContext<SpeedAttributes>) -> String? {
+        if context.isStale { return "过期" }
         if context.state.sampleNumber == 0 { return context.state.lostSample == true ? "无样本" : "待采样" }
-        return context.isStale ? "过期" : nil
+        return nil
     }
 
     private func compact(_ title: String, _ icon: String, _ value: Double, _ tint: Color,
@@ -236,17 +251,18 @@ private struct RelayPressStyle: ButtonStyle {
 private struct RelayPill: View {
     @Environment(\.relayPressed) private var pressed
     let title: String
+    var small = false
 
     var body: some View {
-        Text(title).font(.system(size: 12, weight: .semibold))
+        Text(title).font(.system(size: small ? 11 : 12, weight: .semibold))
             .lineLimit(1).minimumScaleFactor(0.8)
-            .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity)
-            .frame(height: 34)
+            .padding(.horizontal, small ? 9 : 6)
+            .frame(maxWidth: small ? nil : .infinity)
+            .frame(height: small ? 24 : 34)
             .foregroundStyle(pressed ? IslandPalette.pressedInk : IslandPalette.buttonText)
             .background(pressed ? IslandPalette.pressedFill : IslandPalette.buttonFill, in: Capsule())
-            .padding(.horizontal, 4)
-            .frame(height: 44)
+            .padding(.horizontal, small ? 0 : 4)
+            .frame(height: small ? 30 : 44)
             .contentShape(Rectangle())
     }
 }

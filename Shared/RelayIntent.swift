@@ -7,8 +7,37 @@ private struct RelayIntentError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-private func requireHostApp() throws {
-    throw RelayIntentError(message: "请打开灵动网速，由主 App 处理接力。")
+private func requireHostApp(_ message: String = "请打开灵动网速，由主 App 处理接力。") throws {
+    throw RelayIntentError(message: message)
+}
+
+@available(iOS 17.0, *)
+struct StopIslandMonitorIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "停止监控"
+    static var description = IntentDescription("停止本次网速监控，并取消剩余的接力预约。")
+    static var openAppWhenRun: Bool = false
+    #if ISLANDSPEED_MAIN_TARGET_ROUTING
+    @available(iOS 27.0, *)
+    static var allowedExecutionTargets: IntentExecutionTargets { .main }
+    #endif
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .background }
+
+    @Parameter(title: "监控会话标识") var sessionID: String
+    init() { sessionID = "" }
+    init(sessionID: UUID) { self.sessionID = sessionID.uuidString }
+
+    @MainActor func perform() async throws -> some IntentResult {
+        #if ISLANDSPEED_APP
+        guard let id = UUID(uuidString: sessionID) else {
+            throw RelayIntentError(message: "无法识别这张网速卡的监控会话。")
+        }
+        await SpeedMonitor.shared.stopFromIntent(sessionID: id)
+        #else
+        try requireHostApp("停止监控需要由灵动网速主程序处理。")
+        #endif
+        return .result()
+    }
 }
 
 @available(iOS 17.0, *)

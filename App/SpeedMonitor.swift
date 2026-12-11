@@ -110,7 +110,7 @@ import UIKit
     typealias Island = Activity<SpeedAttributes>
     typealias Snapshot = ActivityContent<SpeedAttributes.ContentState>
     private var activity: Island?
-    private var stagingManualActivity: Island?
+    private var stagingActivity: Island?
     var currentActivityID: String { activity?.id ?? "无" }
     private var needsUpgradeRefresh: Bool {
         guard let activity, let build = Self.buildIdentifier else { return false }
@@ -130,6 +130,8 @@ import UIKit
     @Published private(set) var editing = false
     private static let renewalCooldownSeconds = 3
     private static let regularRelevanceScore = 50.0
+    private static let handoffGrace = Duration.milliseconds(650)
+    private static let handoffContentWait = Duration.milliseconds(750)
     private var lastManualRenew: ContinuousClock.Instant?
     private var knownPendingLimit = RelaySchedule.capacity
     private var releasedSlotActivityID: String?
@@ -142,6 +144,7 @@ import UIKit
     private var lastTick: ContinuousClock.Instant?
     private var loop: Task<Void, Never>?
     private var observer: Task<Void, Never>?
+    private var dismissalObservers: [String: Task<Void, Never>] = [:]
     private var foregroundWork: Task<Void, Never>?
     private var sceneIsActive = false
     private enum ForegroundMaintenance: Equatable { case reset, refill, replan }
@@ -174,6 +177,11 @@ import UIKit
     private static let sessionKey = "IslandSpeed.monitoringSession.v122"
     private static let preferencesKey = "IslandSpeed.monitorPreferences"
     private var applyingPreferences = false
+
+    private var savedSession: SavedSession? {
+        guard let data = UserDefaults.standard.data(forKey: Self.sessionKey) else { return nil }
+        return try? JSONDecoder().decode(SavedSession.self, from: data)
+    }
 
     private struct Preferences: Codable {
         let refresh: Int
@@ -279,17 +287,26 @@ import UIKit
     // Rebind only this user's previously started session. Cold intents and
     // foreground launches use the same path. Restoration makes no new requests.
     @discardableResult func restoreIfNeeded() -> Bool {
-        guard !running, !starting,
-              let data = UserDefaults.standard.data(forKey: Self.sessionKey),
-              let saved = try? JSONDecoder().decode(SavedSession.self, from: data) else { return running }
-        let owned = Island.activities.filter { $0.attributes.sessionID == saved.id }
-        let candidates = owned.filter(isLive).sorted { $0.attributes.startedAt < $1.attributes.startedAt }
-        let pending = owned.filter(isPending)
-        if let previous = owned.first(where: { $0.id == saved.currentID }), previous.activityState == .dismissed {
-            UserDefaults.standard.removeObject(forKey: Self.sessionKey)
-            for item in owned { _ = endActivity(item) }
+        guard !running, !starting else { return running }
+        let activities = Island.activities
+        guard let saved = savedSession else {
+            // A stop may have been recorded before ActivityKit finished canceling.
+            for item in activities where !isTerminal(item) { endActivity(item) }
             return false
         }
+        let owned = activities.filter { $0.attributes.sessionID == saved.id }
+        if let currentID = saved.currentID,
+           !owned.contains(where: { $0.id == currentID && $0.activityState != .dismissed }) {
+            // A dismissed card may already be absent when the process next runs.
+            // Prefer ending that session to reviving it from its remaining slots.
+            UserDefaults.standard.removeObject(forKey: Self.sessionKey)
+            for item in owned where !isTerminal(item) { endActivity(item) }
+            status = "网速卡已移除，监控已停止"
+            recordRelay("恢复时找不到原网速卡，已请求解除本轮剩余预约")
+            return false
+        }
+        let candidates = owned.filter(isLive).sorted { $0.attributes.startedAt < $1.attributes.startedAt }
+        let pending = owned.filter(isPending)
         guard !candidates.isEmpty || !pending.isEmpty else {
             UserDefaults.standard.removeObject(forKey: Self.sessionKey)
             return false
@@ -306,22 +323,27 @@ import UIKit
                                relayEnabled: saved.relayEnabled, location: saved.location), restoringSession: true)
         renewCount = saved.renewals
         relayCount = saved.relays
-        let current = candidates.last
+        // If the app was suspended during a scheduled start, hand off from the
+        // saved card the same way we would when the sampler was running.
+        let current = candidates.first { $0.id == saved.currentID } ?? candidates.last
         // Continue the last published sequence, but always rebaseline the
         // network counters after a process restart.
         sampleCount = owned.compactMap { $0.content.state.sampleNumber }.max() ?? 0
         if let current, saved.currentID != current.id { relayCount += 1 }
         // A delayed older pending activity must not later replace a newer one.
-        scheduled = pending.sorted { $0.attributes.startedAt < $1.attributes.startedAt }
+        scheduled = pending
         if let current {
-            let obsolete = scheduled.filter { $0.attributes.startedAt <= current.attributes.startedAt }
-            scheduled.removeAll { $0.attributes.startedAt <= current.attributes.startedAt }
-            for item in obsolete { _ = endActivity(item) }
+            discardScheduled(through: current.attributes.startedAt)
+            for item in candidates where item.id != current.id {
+                if item.attributes.startedAt > current.attributes.startedAt { scheduled.append(item) }
+                else { _ = endActivity(item) }
+            }
         }
-        for older in candidates.dropLast() { _ = endActivity(older) }
+        scheduled.sort { $0.attributes.startedAt < $1.attributes.startedAt }
         running = true
         recoveryActivityID = saved.recoveryActivityID
         bind(current)
+        for item in scheduled { observeDismissal(of: item) }
         refreshQueueStatus()
         beginSampling()
         if UIApplication.shared.applicationState != .active { baseline = (sampleCount, submitCount, Date()) }
@@ -436,8 +458,19 @@ import UIKit
     private func snapshot(_ state: SpeedAttributes.ContentState, relevanceScore: Double? = nil) -> Snapshot {
         // One keepalive per minute of valid, unchanged readings lets an
         // interrupted measurement expire without paying for per-second heartbeats.
-        Snapshot(state: state, staleDate: state.sampleNumber == 0 ? nil : state.sampledAt.addingTimeInterval(90),
+        Snapshot(state: state, staleDate: state.lostSample == true ? nil : state.sampledAt.addingTimeInterval(90),
                  relevanceScore: relevanceScore ?? Self.regularRelevanceScore)
+    }
+
+    private func handoffScore(over previous: Island?) -> Double {
+        guard let previous else { return Self.regularRelevanceScore }
+        // ActivityKit favors the older card when the scores are equal.
+        return min(100, max(Self.regularRelevanceScore, previous.content.relevanceScore) + 1)
+    }
+
+    private static func update(_ target: Island, with content: Snapshot, timestamp: Date) async {
+        if #available(iOS 17.2, *) { await target.update(content, timestamp: timestamp) }
+        else { await target.update(content) }
     }
 
     private func controlUpdates(at scheduledTick: ContinuousClock.Instant) {
@@ -472,8 +505,10 @@ import UIKit
         }
         if hasRecentReading && label != formattedPair(down, up) { suppressedCount += 1 }
         let token = sessionID
-        // Preserve the priority assigned at creation through subsequent updates.
-        let content = snapshot(state, relevanceScore: activity.content.relevanceScore)
+        // Keep the handoff priority until the earlier card has finished ending.
+        // Return to the normal score with the next content update already due.
+        let score = ending.isEmpty ? Self.regularRelevanceScore : activity.content.relevanceScore
+        let content = snapshot(state, relevanceScore: score)
         // Order content revisions (including queue-only changes) separately from
         // the sample timestamp shown in the UI.
         let timestamp = Date()
@@ -482,8 +517,7 @@ import UIKit
         let serial = attemptCount
         let task = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            if #available(iOS 17.2, *) { await activity.update(content, timestamp: timestamp) }
-            else { await activity.update(content) }
+            await Self.update(activity, with: content, timestamp: timestamp)
             guard let self, !Task.isCancelled, self.running, self.sessionID == token,
                   self.activity?.id == activity.id else { return }
             self.submissions.removeValue(forKey: serial)
@@ -538,6 +572,7 @@ import UIKit
         activityAge = target.map { Int(max(0, Date().timeIntervalSince($0.attributes.startedAt))) } ?? 0
         activityState = target.map { String(describing: $0.activityState) } ?? "等待预约"
         guard let target else { return }
+        observeDismissal(of: target)
         lastPublishedValue = "—"; activityAttempts = 0; observedCount = 0; observedAt = nil; lastLatency = 0
         let token = sessionID
         observer = Task { [weak self] in
@@ -548,42 +583,115 @@ import UIKit
         }
     }
 
+    private func observeDismissal(of target: Island) {
+        let id = target.id
+        guard dismissalObservers[id] == nil, !isTerminal(target) else { return }
+        let token = sessionID
+        let wasLive = isLive(target)
+        let updates = target.activityStateUpdates
+        dismissalObservers[id] = Task { [weak self] in
+            defer {
+                if let self, self.sessionID == token {
+                    self.dismissalObservers.removeValue(forKey: id)
+                }
+            }
+            var appeared = wasLive
+            for await state in updates {
+                guard let self, self.running, self.sessionID == token, !Task.isCancelled else { return }
+                if state == .active || state == .stale { appeared = true }
+                if state == .dismissed {
+                    if appeared { self.finish("网速卡已移除，监控已停止") }
+                    return
+                }
+                if state == .ended && !appeared { return }
+            }
+        }
+    }
+
     // Use ActivityKit's state as the source of truth. Several reservations
     // can already be active by the time iOS allows the sampler to run again.
     private func reconcile() {
         guard running else { return }
-        if activity?.activityState == .dismissed { finish("实时活动已被移除"); return }
+        if activity?.activityState == .dismissed { finish("网速卡已移除，监控已停止"); return }
         guard !editing else { return }
         let originalCount = scheduled.count
-        scheduled.removeAll { $0.activityState == .ended || $0.activityState == .dismissed }
+        scheduled.removeAll(where: isTerminal)
         if let newest = scheduled.last(where: { isLive($0) && ending[$0.id] == nil }) {
-            let old = activity
-            let used = scheduled.filter { $0.attributes.startedAt <= newest.attributes.startedAt }
-            scheduled.removeAll { $0.attributes.startedAt <= newest.attributes.startedAt }
-            if let old, old.attributes.startedAt > newest.attributes.startedAt {
-                for item in used { _ = endActivity(item) }
+            if let old = activity, old.attributes.startedAt > newest.attributes.startedAt {
+                discardScheduled(through: newest.attributes.startedAt)
+                refreshQueueStatus()
+            } else if let old = activity, isLive(old) {
+                stageScheduledHandoff(to: newest, from: old)
+                return
             } else {
-                bind(newest)
-                relayCount += 1
-                renewStatus = "预约接力成功"; status = "监控中"
-                saveSession()
-                if let old { _ = endActivity(old) }
-                for item in used where item.id != newest.id { _ = endActivity(item) }
-                recordRelay("预约接力：\(old?.id ?? "等待中") → \(newest.id)")
-                if canScheduleReservations, UIApplication.shared.applicationState != .background, foregroundMaintenance == nil {
-                    foregroundMaintenance = .refill
-                    startForegroundWorkIfNeeded()
-                }
+                adoptScheduled(newest)
             }
-            refreshQueueStatus()
         } else if originalCount != scheduled.count {
             refreshQueueStatus()
         }
-        if activity?.activityState == .ended {
+        if let current = activity, current.activityState == .ended {
+            dismissalObservers.removeValue(forKey: current.id)?.cancel()
             bind(nil); saveSession()
             status = "等待预约接力，正在采样"
         }
         if activity == nil && scheduled.isEmpty { finish("实时活动和预约均已结束") }
+    }
+
+    private func discardScheduled(through date: Date, keepingID: String? = nil) {
+        let expired = scheduled.filter { $0.attributes.startedAt <= date }
+        scheduled.removeAll { $0.attributes.startedAt <= date }
+        for item in expired where item.id != keepingID { _ = endActivity(item) }
+    }
+
+    private func stageScheduledHandoff(to replacement: Island, from previous: Island) {
+        let token = sessionID
+        editing = true
+        Task { [weak self] in
+            guard let self, self.running, self.sessionID == token else { return }
+            defer {
+                if self.sessionID == token {
+                    self.editing = false
+                    self.reconcile()
+                }
+            }
+            let pending = self.pendingAppointments.filter { $0.attributes.startedAt > replacement.attributes.startedAt }
+            let first = self.readState(pending: pending, anchor: replacement.attributes.startedAt,
+                                       total: self.renewCount + self.relayCount + 1)
+            let content = self.snapshot(first, relevanceScore: self.handoffScore(over: previous))
+            guard await self.confirmReplacement(replacement, token: token, firstContent: content),
+                  self.running, self.sessionID == token, self.activity?.id == previous.id,
+                  previous.activityState != .dismissed, self.isLive(replacement) else {
+                if self.running, self.sessionID == token {
+                    self.recordRelay("预约新卡未能接管：\(replacement.id)，状态 \(replacement.activityState)")
+                }
+                return
+            }
+            self.adoptScheduled(replacement)
+        }
+    }
+
+    private func adoptScheduled(_ replacement: Island) {
+        let previous = activity
+        discardScheduled(through: replacement.attributes.startedAt, keepingID: replacement.id)
+        bind(replacement)
+        relayCount += 1
+        // A staged handoff may already have submitted the first content.
+        let initial = replacement.content.state
+        if initial.totalRelays == renewCount + relayCount {
+            lastState = initial; lastAttempt = .now; lastPublishedValue = key(initial)
+        }
+        renewStatus = "预约接力成功"; status = "监控中"
+        saveSession()
+        if let previous {
+            if isTerminal(previous) { dismissalObservers.removeValue(forKey: previous.id)?.cancel() }
+            else { endActivity(previous) }
+        }
+        recordRelay("预约接力：\(previous?.id ?? "等待中") → \(replacement.id)")
+        refreshQueueStatus()
+        if canScheduleReservations, UIApplication.shared.applicationState != .background, foregroundMaintenance == nil {
+            foregroundMaintenance = .refill
+            startForegroundWorkIfNeeded()
+        }
     }
 
     private var endAssertion = UIBackgroundTaskIdentifier.invalid
@@ -592,20 +700,24 @@ import UIKit
         let token = endAssertion; endAssertion = .invalid
         UIApplication.shared.endBackgroundTask(token)
     }
-    // Share the same cleanup if stop or another handoff also owns the ID.
-    // Start each end independently so a slow retirement cannot block promotion.
-    @discardableResult private func endActivity(_ target: Island) -> Task<Void, Never> {
-        if let task = ending[target.id] { return task }
+    private func retainHandoffTimeInBackground() {
         if UIApplication.shared.applicationState == .background, endAssertion == .invalid {
             endAssertion = UIApplication.shared.beginBackgroundTask(withName: "Finish IslandSpeed activities") { [weak self] in
                 MainActor.assumeIsolated { self?.releaseEndAssertion() }
             }
         }
+    }
+    // Share the same cleanup if stop or another handoff also owns the ID.
+    // Start each end independently so a slow retirement cannot block promotion.
+    @discardableResult private func endActivity(_ target: Island) -> Task<Void, Never> {
+        if let task = ending[target.id] { return task }
+        dismissalObservers.removeValue(forKey: target.id)?.cancel()
+        retainHandoffTimeInBackground()
         let task = Task { [weak self] in
             await target.end(nil, dismissalPolicy: .immediate)
             guard let self else { return }
             self.ending.removeValue(forKey: target.id)
-            if self.ending.isEmpty { self.releaseEndAssertion() }
+            if self.ending.isEmpty, self.stagingActivity == nil { self.releaseEndAssertion() }
         }
         ending[target.id] = task
         return task
@@ -623,10 +735,18 @@ import UIKit
         return sessionID == token && !Task.isCancelled && targets.allSatisfy(isTerminal)
     }
 
-    private func confirmManualReplacement(_ replacement: Island, token: UUID) async -> Bool {
-        stagingManualActivity = replacement
+    private func confirmReplacement(_ replacement: Island, token: UUID, firstContent: Snapshot? = nil) async -> Bool {
+        guard running, sessionID == token, !Task.isCancelled else { return false }
+        stagingActivity = replacement
+        observeDismissal(of: replacement)
+        retainHandoffTimeInBackground()
+        var firstUpdate: Task<Void, Never>?
         defer {
-            if stagingManualActivity?.id == replacement.id { stagingManualActivity = nil }
+            firstUpdate?.cancel()
+            if stagingActivity?.id == replacement.id {
+                stagingActivity = nil
+                if ending.isEmpty { releaseEndAssertion() }
+            }
         }
         let previous = activity
         func canContinue() -> Bool {
@@ -641,10 +761,33 @@ import UIKit
         }
         guard canContinue(), isLive(replacement) else { return false }
 
-        // ActivityKit's active state is available before we can know what the island has rendered.
-        // Keep its predecessor briefly while the system can switch to the higher-priority card.
+        if let firstContent {
+            let timestamp = Date()
+            firstUpdate = Task { [weak self] in
+                guard let self, !Task.isCancelled, self.running, self.sessionID == token,
+                      self.stagingActivity?.id == replacement.id else { return }
+                await Self.update(replacement, with: firstContent, timestamp: timestamp)
+            }
+            func receivedFirstContent() -> Bool {
+                let current = replacement.content
+                return current.relevanceScore == firstContent.relevanceScore
+                    && current.state.totalRelays == firstContent.state.totalRelays
+            }
+            let deadline = ContinuousClock.now.advanced(by: Self.handoffContentWait)
+            while canContinue(), isLive(replacement), !receivedFirstContent(), ContinuousClock.now < deadline {
+                do { try await Task.sleep(for: .milliseconds(25)) }
+                catch { return false }
+            }
+            guard canContinue(), isLive(replacement) else { return false }
+            let result = receivedFirstContent() ? "已观察到首个内容状态" : "等待首个内容状态超时"
+            recordRelay("预约新卡 \(replacement.id)：\(result)，目标优先级 \(firstContent.relevanceScore)")
+        }
+
+        // ActivityKit state precedes the island's presentation. Keep both
+        // activities alive briefly after the replacement has a chance to render.
         if previous.map(isLive) == true {
-            do { try await Task.sleep(for: .milliseconds(250)) }
+            let grace = UIApplication.shared.applicationState == .active ? .milliseconds(250) : Self.handoffGrace
+            do { try await Task.sleep(for: grace) }
             catch { return false }
         }
         return canContinue() && isLive(replacement)
@@ -728,14 +871,9 @@ import UIKit
             let state = readState(pending: pendingAppointments, anchor: anchor, total: renewCount + relayCount + 1)
             let attrs = SpeedAttributes(sessionID: token, startedAt: anchor, buildIdentifier: Self.buildIdentifier,
                                         monitoringStartedAt: monitoringStartedAt)
-            if let request {
-                // With equal scores the system prefers the older card. Leave room
-                // above the regular score for a newly requested manual replacement.
-                let oldScore = old?.content.relevanceScore ?? Self.regularRelevanceScore
-                let score = min(100, max(Self.regularRelevanceScore, oldScore) + 1)
-                return (try request(attrs, snapshot(state, relevanceScore: score)), state)
-            }
-            return (try Island.request(attributes: attrs, content: snapshot(state), pushType: nil), state)
+            let content = snapshot(state, relevanceScore: handoffScore(over: old))
+            if let request { return (try request(attrs, content), state) }
+            return (try Island.request(attributes: attrs, content: content, pushType: nil), state)
         }
         if fromIntent, !pendingAppointments.isEmpty, pendingAppointments.count >= knownPendingLimit {
             guard await freeSlot(), canReplaceCurrent() else {
@@ -752,19 +890,18 @@ import UIKit
                       await freeSlot(), canReplaceCurrent(), !Task.isCancelled, UIApplication.shared.applicationState == .active else { throw error }
                 (new, initial) = try create()
             }
-            if fromIntent {
-                recordRelay("按钮\(operation)已请求新活动 \(new.id)，初始状态 \(new.activityState)")
-                guard await confirmManualReplacement(new, token: token),
-                      running, sessionID == token, activity?.id == old?.id,
-                      old?.activityState != .dismissed, !Task.isCancelled, isLive(new) else {
-                    _ = endActivity(new)
-                    if running, sessionID == token {
-                        renewFailures += 1
-                        renewStatus = "新活动未能接管，已撤销本次\(operation)"
-                        recordRelay("\(renewStatus)：\(new.id)，状态 \(new.activityState)")
-                    }
-                    return false
+            recordRelay("\(source)\(operation)已请求新活动 \(new.id)，初始状态 \(new.activityState)")
+            guard await confirmReplacement(new, token: token),
+                  running, sessionID == token, activity?.id == old?.id,
+                  old?.activityState != .dismissed, !Task.isCancelled, isLive(new),
+                  (!(recoveringQueue || resettingQueue) || revision == reservationRevision) else {
+                _ = endActivity(new)
+                if running, sessionID == token {
+                    renewFailures += 1
+                    renewStatus = "新活动未能接管，已撤销本次\(operation)"
+                    recordRelay("\(renewStatus)：\(new.id)，状态 \(new.activityState)")
                 }
+                return false
             }
             bind(new); renewCount += 1; lastState = initial; lastAttempt = .now
             if recoveringQueue { recoveryActivityID = new.id }
@@ -798,6 +935,7 @@ import UIKit
         if let request { next = try request(attributes, content, alert, date) }
         else { next = try ReserveOneIslandIntent.schedule(attributes, content, alert, date) }
         scheduled.append(next)
+        observeDismissal(of: next)
         scheduled.sort { $0.attributes.startedAt < $1.attributes.startedAt }
         refreshQueueStatus()
     }
@@ -966,8 +1104,33 @@ import UIKit
     }
 
     func stop() { finish("已停止") }
-    private func finish(_ reason: String) {
-        guard running else { return }
+
+    func stopFromIntent(sessionID requestedSession: UUID) async {
+        let targets: [Island]
+        if running, sessionID == requestedSession {
+            targets = finish("已从网速卡停止")
+        } else {
+            // The button may be delivered to a newly launched process. Clear
+            // the stored session directly so cleanup never restarts sampling.
+            if !running, savedSession?.id == requestedSession {
+                UserDefaults.standard.removeObject(forKey: Self.sessionKey)
+                status = "已从网速卡停止"
+            }
+            targets = Island.activities.filter { $0.attributes.sessionID == requestedSession && !isTerminal($0) }
+            for item in targets { endActivity(item) }
+            if !targets.isEmpty { recordRelay("从网速卡请求关闭 \(targets.count) 张活动及预约") }
+        }
+        if !targets.isEmpty, !(await waitForEnd(targets, token: sessionID)) {
+            recordRelay("停止监控后仍在等待系统结束活动及预约")
+        }
+    }
+
+    @discardableResult private func finish(_ reason: String) -> [Island] {
+        guard running else { return [] }
+        let tracked = scheduled + [activity, stagingActivity].compactMap { $0 }
+        let owned = Island.activities.filter { $0.attributes.sessionID == sessionID }
+        var ids: Set<String> = []
+        let targets = (tracked + owned).filter { $0.activityState != .dismissed && ids.insert($0.id).inserted }
         UserDefaults.standard.removeObject(forKey: Self.sessionKey)
         running = false
         relayInterval = max(RelaySchedule.minimumInterval, relayInterval)
@@ -977,20 +1140,20 @@ import UIKit
         foregroundRelayPaused = false
         nextForegroundReplan = nil
         loop?.cancel(); loop = nil; foregroundWork?.cancel()
+        for observer in dismissalObservers.values { observer.cancel() }
+        dismissalObservers.removeAll()
+        baseline = nil
         foregroundRecoveryRequest = nil; foregroundMaintenance = nil; retiringAppointments.removeAll()
         foregroundRecoveryStatus = nil
-        let old = activity
         bind(nil)
-        if let old { _ = endActivity(old) }
-        if let candidate = stagingManualActivity {
-            stagingManualActivity = nil
-            _ = endActivity(candidate)
-        }
-        for item in scheduled { _ = endActivity(item) }
+        stagingActivity = nil
         scheduled.removeAll(); appointmentDates = []
+        for item in targets { endActivity(item) }
+        if ending.isEmpty { releaseEndAssertion() }
         location.stop(); hasReading = false; lastValid = nil
         status = reason; activityState = "已停止"; relayStatus = "预约已取消"
-        recordRelay("停止监控：\(reason)")
+        recordRelay("停止监控：\(reason)，请求结束 \(targets.count) 张活动及预约")
+        return targets
     }
 
     func openRelayRecovery(_ url: URL) {
