@@ -149,7 +149,7 @@ import UIKit
     private var sceneIsActive = false
     private enum ForegroundMaintenance: Equatable { case reset, refill, replan }
     @Published private var foregroundMaintenance: ForegroundMaintenance?
-    @Published private var foregroundRecoveryRequest: String?
+    @Published private var foregroundRecoveryRequest: RelayRecoveryLink.Target?
     private var retiringAppointments: Set<String> = []
     private var recoveryActivityID: String?
     private var baseline: (samples: Int, submits: Int, date: Date)?
@@ -286,7 +286,7 @@ import UIKit
 
     // Rebind only this user's previously started session. Cold intents and
     // foreground launches use the same path. Restoration makes no new requests.
-    @discardableResult func restoreIfNeeded() -> Bool {
+    @discardableResult func restoreIfNeeded(preferring target: RelayRecoveryLink.Target? = nil) -> Bool {
         guard !running, !starting else { return running }
         let activities = Island.activities
         guard let saved = savedSession else {
@@ -295,17 +295,20 @@ import UIKit
             return false
         }
         let owned = activities.filter { $0.attributes.sessionID == saved.id }
-        if let currentID = saved.currentID,
-           !owned.contains(where: { $0.id == currentID && $0.activityState != .dismissed }) {
-            // A dismissed card may already be absent when the process next runs.
-            // Prefer ending that session to reviving it from its remaining slots.
+        let candidates = owned.filter(isLive).sorted { $0.attributes.startedAt < $1.attributes.startedAt }
+        let requested = candidates.first {
+            $0.id == target?.activityID && (target?.sessionID == nil || target?.sessionID == saved.id)
+        }
+        let savedCard = owned.first { $0.id == saved.currentID }
+        if savedCard?.activityState == .dismissed || (saved.currentID != nil && savedCard == nil && requested == nil) {
+            // A missing card can indicate a swipe. Adopt a remaining card in
+            // this case only when the user explicitly acted on that live card.
             UserDefaults.standard.removeObject(forKey: Self.sessionKey)
             for item in owned where !isTerminal(item) { endActivity(item) }
             status = "网速卡已移除，监控已停止"
             recordRelay("恢复时找不到原网速卡，已请求解除本轮剩余预约")
             return false
         }
-        let candidates = owned.filter(isLive).sorted { $0.attributes.startedAt < $1.attributes.startedAt }
         let pending = owned.filter(isPending)
         guard !candidates.isEmpty || !pending.isEmpty else {
             UserDefaults.standard.removeObject(forKey: Self.sessionKey)
@@ -325,7 +328,7 @@ import UIKit
         relayCount = saved.relays
         // If the app was suspended during a scheduled start, hand off from the
         // saved card the same way we would when the sampler was running.
-        let current = candidates.first { $0.id == saved.currentID } ?? candidates.last
+        let current = candidates.first { $0.id == saved.currentID } ?? requested ?? candidates.last
         // Continue the last published sequence, but always rebaseline the
         // network counters after a process restart.
         sampleCount = owned.compactMap { $0.content.state.sampleNumber }.max() ?? 0
@@ -813,20 +816,37 @@ import UIKit
     }
 
     private typealias ImmediateRequest = @MainActor (SpeedAttributes, Snapshot) throws -> Island
+
+    private func currentCardForAction(_ target: RelayRecoveryLink.Target) async -> Island? {
+        restoreIfNeeded(preferring: target)
+        reconcile()
+        let activityID = target.activityID
+        let token = sessionID
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        // The system can display a scheduled card while the sampler still
+        // owns its predecessor during the handoff. Wait for the tapped card.
+        while running, sessionID == token, activity?.id != activityID, editing,
+              scheduled.contains(where: { $0.id == activityID && isLive($0) }),
+              ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(25)) } catch { return nil }
+        }
+        guard !Task.isCancelled, isCurrent(token, activityID) else { return nil }
+        return activity
+    }
+
     func renewNow() {
         Task { _ = await renew(source: "前台", request: nil) }
     }
     func renewFromIntent(activityID: String, request: @escaping @MainActor (SpeedAttributes, Snapshot) throws -> Island) async -> Bool {
-        restoreIfNeeded()
-        reconcile()
+        let current = await currentCardForAction(.init(activityID: activityID, sessionID: nil))
         buttonAttempts += 1
-        guard let current = activity, running, current.id == activityID else {
+        guard let current, isCurrent(sessionID, current.id) else {
             buttonSkipped += 1; buttonResult = "活动已变化或未监控，请从当前网速卡操作。"
             recordRelay(buttonResult); return false
         }
         let token = sessionID
         buttonStage = "主程序收到按钮"
-        let success = await renew(source: "按钮", request: request)
+        let success = await renew(source: "按钮", request: request, expectedActivityID: current.id)
         guard sessionID == token else { return false }
         if success { buttonSuccesses += 1 } else { buttonFailures += 1 }
         buttonStage = success ? "新活动已绑定" : "未创建新活动"
@@ -835,13 +855,14 @@ import UIKit
         return success
     }
 
-    private func renew(source: String, request: ImmediateRequest?, recoveringQueue: Bool = false,
+    private func renew(source: String, request: ImmediateRequest?, expectedActivityID: String? = nil, recoveringQueue: Bool = false,
                        resettingQueue: Bool = false) async -> Bool {
         reconcile()
         let fromIntent = request != nil
         let operation = fromIntent ? "刷新" : "接力"
         let old = activity
         guard running, !editing, old.map(isLive) ?? resettingQueue,
+              expectedActivityID == nil || old?.id == expectedActivityID,
               fromIntent || (!Task.isCancelled && UIApplication.shared.applicationState == .active) else {
             renewStatus = "\(operation)处理中或当前活动不可用"; return false
         }
@@ -998,13 +1019,12 @@ import UIKit
     }
 
     func reserveOneFromIntent(activityID: String, request: @escaping ReservationRequest) async -> Bool {
-        restoreIfNeeded()
-        reconcile()
+        let current = await currentCardForAction(.init(activityID: activityID, sessionID: nil))
         standaloneAttempts += 1
         let pending = pendingAppointments
         let now = Date()
-        guard #available(iOS 26.0, *), running, relayEnabled, !clearingAppointments, !editing,
-              let current = activity, current.id == activityID, isLive(current),
+        guard #available(iOS 26.0, *), relayEnabled, !clearingAppointments, !editing,
+              let current, isCurrent(sessionID, current.id),
               let date = RelaySchedule.additionDate(anchor: queueAnchor ?? current.attributes.startedAt,
                                                      interval: relayInterval, now: now,
                                                      existing: pending.map { $0.attributes.startedAt }) else {
@@ -1160,9 +1180,9 @@ import UIKit
         return targets
     }
 
-    func openRelayRecovery(_ url: URL) {
-        guard relayEnabled, let id = RelayRecoveryLink.activityID(from: url) else { return }
-        foregroundRecoveryRequest = id
+    func openRelayRecovery(_ target: RelayRecoveryLink.Target) {
+        guard relayEnabled else { return }
+        foregroundRecoveryRequest = target
         startForegroundWorkIfNeeded()
     }
 
@@ -1176,7 +1196,7 @@ import UIKit
             if running && baseline == nil { baseline = (sampleCount, submitCount, Date()) }
         }
         guard phase == .active else { return }
-        let restored = !running && restoreIfNeeded()
+        let restored = !running && restoreIfNeeded(preferring: foregroundRecoveryRequest)
         reconcile()
         refreshLocation()
         let returned = baseline != nil
@@ -1213,14 +1233,13 @@ import UIKit
             }
             let maintenance = foregroundMaintenance
             foregroundMaintenance = nil
-            if maintenance == .reset {
-                let request = foregroundRecoveryRequest
-                await resetInForeground()
-                if foregroundRecoveryRequest == request { foregroundRecoveryRequest = nil }
-            } else if let id = foregroundRecoveryRequest {
+            if let target = foregroundRecoveryRequest {
                 if maintenance == .replan { foregroundMaintenance = .replan }
-                await recoverQueueFromLink(activityID: id)
-                if foregroundRecoveryRequest == id { foregroundRecoveryRequest = nil }
+                let handled = await recoverQueueFromLink(target)
+                if foregroundRecoveryRequest == target { foregroundRecoveryRequest = nil }
+                if !handled, !Task.isCancelled, maintenance == .reset { await resetInForeground() }
+            } else if maintenance == .reset {
+                await resetInForeground()
             } else {
                 if maintenance == .replan {
                     guard canScheduleReservations else { continue }
@@ -1266,31 +1285,29 @@ import UIKit
         }
     }
 
-    private func recoverQueueFromLink(activityID: String) async {
-        restoreIfNeeded()
-        reconcile()
-        guard running, canScheduleReservations, let current = activity, isLive(current) else {
+    private func recoverQueueFromLink(_ target: RelayRecoveryLink.Target) async -> Bool {
+        let matchingCard = await currentCardForAction(target)
+        guard running, canScheduleReservations, !Task.isCancelled,
+              let current = activity, isLive(current),
+              target.sessionID.map({ $0 == sessionID }) ?? (matchingCard != nil) else {
             showForegroundRecovery("当前没有可补齐预约的网速活动。")
-            return
-        }
-        guard current.id == activityID else {
-            // Another handoff may have finished while the app was opening.
-            if foregroundRecoveryStatus == nil { reportForegroundRecovery(for: current) }
-            return
+            return false
         }
         let token = sessionID
-        if recoveryActivityID != current.id && pendingAppointments.isEmpty {
-            let renewed = await renew(source: "耗尽预约恢复", request: nil, recoveringQueue: true)
-            guard running, sessionID == token, canScheduleReservations else { return }
+        let shouldRenew = pendingAppointments.isEmpty || current.activityState == .stale || latestUpdateIsStalled
+        if recoveryActivityID != current.id && shouldRenew {
+            let renewed = await renew(source: "预约恢复", request: nil, expectedActivityID: current.id, recoveringQueue: true)
+            guard running, sessionID == token, canScheduleReservations else { return true }
             guard renewed, let replacement = activity, replacement.id != current.id,
                   isCurrent(token, replacement.id) else {
                 showForegroundRecovery(renewStatus)
-                return
+                return true
             }
             reportForegroundRecovery(for: replacement)
         } else {
             await replanInForeground(reporting: true)
         }
+        return true
     }
 
     private func reportForegroundRecovery(for current: Island) {

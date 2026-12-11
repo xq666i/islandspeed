@@ -53,10 +53,10 @@ import UIKit
             .onAppear { monitor.sceneChanged(scenePhase) }
             .onChange(of: scenePhase) { phase in monitor.sceneChanged(phase) }
             .onOpenURL { url in
-                guard RelayRecoveryLink.activityID(from: url) != nil else { return }
+                guard let target = RelayRecoveryLink.target(from: url) else { return }
                 page = .monitor
                 presentedSheet = nil
-                monitor.openRelayRecovery(url)
+                monitor.openRelayRecovery(target)
             }
     }
 

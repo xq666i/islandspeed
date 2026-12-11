@@ -20,21 +20,33 @@ struct SpeedAttributes: ActivityAttributes {
 }
 
 enum RelayRecoveryLink {
-    static func url(activityID: String) -> URL? {
+    struct Target: Equatable {
+        let activityID: String
+        let sessionID: UUID?
+    }
+
+    static func url(activityID: String, sessionID: UUID?) -> URL? {
         var components = URLComponents()
         components.scheme = "islandspeed"
         components.host = "relay"
         components.path = "/restore"
-        components.queryItems = [URLQueryItem(name: "activity", value: activityID)]
+        var items = [URLQueryItem(name: "activity", value: activityID)]
+        if let sessionID {
+            items.append(URLQueryItem(name: "session", value: sessionID.uuidString))
+        }
+        components.queryItems = items
         return components.url
     }
 
-    static func activityID(from url: URL) -> String? {
+    static func target(from url: URL) -> Target? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme == "islandspeed", components.host == "relay", components.path == "/restore",
-              let items = components.queryItems, items.count == 1, items[0].name == "activity",
-              let activityID = items[0].value, !activityID.isEmpty else { return nil }
-        return activityID
+              let items = components.queryItems, let first = items.first, first.name == "activity",
+              let activityID = first.value, !activityID.isEmpty else { return nil }
+        if items.count == 1 { return Target(activityID: activityID, sessionID: nil) }
+        guard items.count == 2, items[1].name == "session", let value = items[1].value,
+              let sessionID = UUID(uuidString: value) else { return nil }
+        return Target(activityID: activityID, sessionID: sessionID)
     }
 }
 

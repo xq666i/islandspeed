@@ -126,17 +126,20 @@ struct SpeedWidget: Widget {
 
     @available(iOS 17.0, *)
     private func relayActions(_ context: ActivityViewContext<SpeedAttributes>) -> some View {
-        let relayEnabled = context.state.alignedRelays != nil
+        let state = context.state
+        let relayEnabled = state.alignedRelays != nil
+        let count = state.pendingRelays ?? 0
+        let queueMayBeOutdated = state.nextRelay.map { $0 <= Date() } ?? context.isStale
         return HStack(spacing: 8) {
             if #available(iOS 26.0, *), relayEnabled {
-                let full = (context.state.pendingRelays ?? 0) >= 4
+                let full = count >= 4 && !queueMayBeOutdated
                 Button(intent: ReserveOneIslandIntent(activityID: context.activityID)) {
                     RelayPill(title: full ? "预约已满" : "新增预约")
                 }
                 .disabled(full)
             }
-            if relayEnabled, context.state.pendingRelays == 0,
-               let url = RelayRecoveryLink.url(activityID: context.activityID) {
+            if relayEnabled, count == 0 || queueMayBeOutdated,
+               let url = RelayRecoveryLink.url(activityID: context.activityID, sessionID: context.attributes.sessionID) {
                 Link(destination: url) {
                     RelayPill(title: "打开并补齐")
                 }
