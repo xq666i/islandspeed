@@ -133,8 +133,12 @@ struct SpeedWidget: Widget {
         return HStack(spacing: 8) {
             if #available(iOS 26.0, *), relayEnabled {
                 let full = count >= 4 && !queueMayBeOutdated
+                let replace = SpeedAttributes.ContentState.needsReplacement(
+                    pending: count, startedAt: context.attributes.startedAt, interval: state.relayIntervalSeconds,
+                    stale: context.isStale, now: Date()
+                )
                 Button(intent: ReserveOneIslandIntent(activityID: context.activityID)) {
-                    RelayPill(title: full ? "预约已满" : "新增预约")
+                    RelayPill(title: full ? "预约已满" : (replace ? "刷新" : "新增预约"))
                 }
                 .disabled(full)
             }

@@ -12,6 +12,17 @@ struct SpeedAttributes: ActivityAttributes {
         var nextRelay: Date? = nil
         var alignedRelays: Int? = nil
         var lostSample: Bool? = nil
+        var relayIntervalSeconds: Int? = nil
+
+        // The widget can be displaying cached state. The app evaluates the
+        // same policy with the actual queue and current interval at tap time.
+        static func needsReplacement(pending: Int, startedAt: Date, interval: Int?,
+                                     stale: Bool, now: Date) -> Bool {
+            guard pending == 0 else { return false }
+            if stale { return true }
+            guard let interval, interval > 0 else { return false }
+            return now.timeIntervalSince(startedAt) >= Double(interval)
+        }
     }
     var sessionID: UUID? = nil
     var startedAt: Date

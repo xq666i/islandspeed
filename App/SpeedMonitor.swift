@@ -464,7 +464,7 @@ import UIKit
         sessionID = UUID()
         let date = Date()
         let initial = SpeedAttributes.ContentState(down: 0, up: 0, sampledAt: date, sampleNumber: 0,
-                                                   alignedRelays: relayEnabled ? 0 : nil)
+                                                   alignedRelays: relayEnabled ? 0 : nil, relayIntervalSeconds: relayInterval)
         let new: Island
         do {
             new = try Island.request(attributes: .init(sessionID: sessionID, startedAt: date,
@@ -559,7 +559,8 @@ import UIKit
             up: valid ? RateStabilizer.value(up, previous: previous?.up) : 0,
             sampledAt: lastSample ?? Date(), sampleNumber: valid ? sampleCount : 0,
             pendingRelays: pending.count, totalRelays: total, nextRelay: pending.first?.attributes.startedAt,
-            alignedRelays: aligned, lostSample: !valid && lastSample != nil ? true : nil)
+            alignedRelays: aligned, lostSample: !valid && lastSample != nil ? true : nil,
+            relayIntervalSeconds: relayInterval)
     }
 
     private func key(_ state: SpeedAttributes.ContentState) -> String {
@@ -614,6 +615,7 @@ import UIKit
         if let previous = lastState, label == key(previous),
            state.pendingRelays == previous.pendingRelays, state.totalRelays == previous.totalRelays,
            state.nextRelay == previous.nextRelay, state.alignedRelays == previous.alignedRelays,
+           state.relayIntervalSeconds == previous.relayIntervalSeconds,
            !refreshFreshness && !retryUnreturned {
             unchangedChecks += 1
             return
@@ -801,11 +803,24 @@ import UIKit
             if isTerminal(previous) { dismissalObservers.removeValue(forKey: previous.id)?.cancel() }
             else { endActivity(previous) }
         }
+        retireOlderCards(after: replacement)
         recordRelay("预约接力：\(previous?.id ?? "等待中") → \(replacement.id)")
         refreshQueueStatus()
         if canScheduleReservations, UIApplication.shared.applicationState != .background, foregroundMaintenance == nil {
             foregroundMaintenance = .refill
             startForegroundWorkIfNeeded()
+        }
+    }
+
+    // An earlier handoff may have left another live card behind. Never
+    // retire pending reservations, newer cards or a different session.
+    private func retireOlderCards(after current: Island) {
+        guard isCurrent(sessionID, current.id) else { return }
+        for item in Island.activities where item.attributes.sessionID == sessionID
+            && item.id != current.id && item.attributes.startedAt < current.attributes.startedAt
+            && isLive(item) && ending[item.id] == nil {
+            recordRelay("清理本轮残留旧卡 \(item.id)")
+            endActivity(item)
         }
     }
 
@@ -927,7 +942,7 @@ import UIKit
         }
     }
 
-    private typealias ImmediateRequest = @MainActor (SpeedAttributes, Snapshot) throws -> Island
+    typealias ImmediateRequest = @MainActor (SpeedAttributes, Snapshot) throws -> Island
 
     private func currentCardForAction(_ target: RelayRecoveryLink.Target) async -> Island? {
         restoreIfNeeded(preferring: target)
@@ -1042,7 +1057,16 @@ import UIKit
             renewStatus = "\(source)\(operation)成功"; status = "监控中"
             saveSession(); refreshQueueStatus()
             recordRelay("\(source)\(operation)：\(old?.id ?? "等待中") → \(new.id)，新活动状态 \(new.activityState)")
-            if let old { _ = endActivity(old) }
+            if let old {
+                endActivity(old)
+                // Give the system time to acknowledge removal before the
+                // background intent returns. Cleanup continues on timeout.
+                if fromIntent, !(await waitForEnd([old], token: token)), sessionID == token {
+                    recordRelay("新卡已接管，仍在等待系统移除旧卡 \(old.id)")
+                }
+            }
+            guard isCurrent(token, new.id) else { return false }
+            retireOlderCards(after: new)
             if !fromIntent && canScheduleReservations {
                 _ = await editReservations(for: new, token: token, endingActivity: old)
             }
@@ -1061,7 +1085,8 @@ import UIKit
     private func appendReservation(at date: Date, token: UUID, request: ReservationRequest? = nil) throws {
         let attributes = SpeedAttributes(sessionID: token, startedAt: date, buildIdentifier: Self.buildIdentifier,
                                          monitoringStartedAt: monitoringStartedAt)
-        let blank = SpeedAttributes.ContentState(down: 0, up: 0, sampledAt: date, sampleNumber: 0, alignedRelays: 0)
+        let blank = SpeedAttributes.ContentState(down: 0, up: 0, sampledAt: date, sampleNumber: 0, alignedRelays: 0,
+                                                 relayIntervalSeconds: relayInterval)
         let content = snapshot(blank)
         let alert = AlertConfiguration(
             title: "灵动网速",
@@ -1130,16 +1155,37 @@ import UIKit
         return true
     }
 
-    func reserveOneFromIntent(activityID: String, request: @escaping ReservationRequest) async -> Bool {
+    func reserveOneFromIntent(activityID: String, request: @escaping ReservationRequest,
+                              replace: @escaping ImmediateRequest) async -> Bool {
         let current = await currentCardForAction(.init(activityID: activityID, sessionID: nil))
         standaloneAttempts += 1
         let pending = pendingAppointments
         let now = Date()
-        guard #available(iOS 26.0, *), relayEnabled, !clearingAppointments, !editing,
-              let current, isCurrent(sessionID, current.id),
-              let date = RelaySchedule.additionDate(anchor: queueAnchor ?? current.attributes.startedAt,
-                                                     interval: relayInterval, now: now,
-                                                     existing: pending.map { $0.attributes.startedAt }) else {
+        guard #available(iOS 26.0, *), canScheduleReservations, !editing,
+              let current, isCurrent(sessionID, current.id) else {
+            standaloneResult = "当前活动已变化、接力忙或预约已关闭"
+            recordRelay(standaloneResult)
+            return false
+        }
+
+        // A late tap must not skip the missed relay and leave a frozen
+        // card on the island until the next time slot. Use one request.
+        if SpeedAttributes.ContentState.needsReplacement(
+            pending: pending.count, startedAt: current.attributes.startedAt, interval: relayInterval,
+            stale: current.activityState == .stale || latestUpdateIsStalled, now: now
+        ) {
+            let token = sessionID
+            let switched = await renew(source: "末卡超时", request: replace,
+                                       expectedActivityID: current.id, recoveringQueue: true)
+            guard sessionID == token else { return false }
+            if switched { standaloneSuccesses += 1 }
+            standaloneResult = switched ? "预约已用完，已刷新网速卡，可继续新增预约" : renewStatus
+            recordRelay(standaloneResult)
+            return switched
+        }
+        guard let date = RelaySchedule.additionDate(anchor: queueAnchor ?? current.attributes.startedAt,
+                                                   interval: relayInterval, now: now,
+                                                   existing: pending.map { $0.attributes.startedAt }) else {
             standaloneResult = pending.count >= RelaySchedule.capacity ? "预约已满" : "当前活动已变化、接力忙或预约已关闭"
             recordRelay(standaloneResult)
             return false
@@ -1436,8 +1482,10 @@ import UIKit
             return false
         }
         let token = sessionID
-        let shouldRenew = pendingAppointments.isEmpty || current.activityState == .stale || latestUpdateIsStalled
-        if recoveryActivityID != current.id && shouldRenew {
+        let expired = Date().timeIntervalSince(current.attributes.startedAt) >= Double(relayInterval)
+        let needsNewCard = current.activityState == .stale || latestUpdateIsStalled
+            || (pendingAppointments.isEmpty && (recoveryActivityID != current.id || expired))
+        if needsNewCard {
             let renewed = await renew(source: "预约恢复", request: nil, expectedActivityID: current.id, recoveringQueue: true)
             guard running, sessionID == token, canScheduleReservations else { return true }
             guard renewed, let replacement = activity, replacement.id != current.id,
@@ -1479,7 +1527,7 @@ import UIKit
         let extra = ["本轮成功预约峰值：\(reservationPeak) · 当前待接力：\(pendingCount) · 累计接力：\(renewCount + relayCount)",
                      "预约时间表：\(pendingAppointments.map { $0.attributes.startedAt.formatted(.dateTime.hour().minute().second()) }.joined(separator: "、"))",
                      "队列重置：\(queueResetStatus)", "最近预约探测：\(reservationProbe)", "最近预约失败：\(reservationFailure)",
-                     "重排预约：\(standaloneAttempts) 次，成功 \(standaloneSuccesses) 次；\(standaloneResult)",
+                     "新增预约或末卡刷新：\(standaloneAttempts) 次，成功 \(standaloneSuccesses) 次；\(standaloneResult)",
                      "Intent 路由：\(intentRoutingMode)",
                      "按钮接力：\(buttonAttempts) 次，成功 \(buttonSuccesses) 次，失败 \(buttonFailures) 次，跳过 \(buttonSkipped) 次；阶段：\(buttonStage)；\(buttonResult)", "--- 接力事件（最近120条，跨启动保留） ---"]
         UIPasteboard.general.string = (lines + extra + relayEvents).joined(separator: "\n")

@@ -75,7 +75,7 @@ struct RelayIslandMainIntent: LiveActivityIntent {
 struct ReserveOneIslandIntent: LiveActivityIntent {
     static var isDiscoverable: Bool { false }
     static var title: LocalizedStringResource = "新增预约"
-    static var description = IntentDescription("按当前网速活动的时间表补一个预约。")
+    static var description = IntentDescription("新增一个预约。预约用完且网速卡已超时，先刷新网速卡。")
     static var openAppWhenRun: Bool = false
     #if ISLANDSPEED_MAIN_TARGET_ROUTING
     @available(iOS 27.0, *)
@@ -106,7 +106,9 @@ struct ReserveOneIslandIntent: LiveActivityIntent {
         #if ISLANDSPEED_APP
         let monitor = SpeedMonitor.shared
         guard #available(iOS 26.0, *) else { throw RelayIntentError(message: "当前系统不支持预约活动。") }
-        guard await monitor.reserveOneFromIntent(activityID: activityID, request: Self.schedule) else { throw RelayIntentError(message: monitor.standaloneResult) }
+        guard await monitor.reserveOneFromIntent(activityID: activityID, request: Self.schedule, replace: { attributes, content in
+            try Activity<SpeedAttributes>.request(attributes: attributes, content: content, pushType: nil)
+        }) else { throw RelayIntentError(message: monitor.standaloneResult) }
         #else
         try requireHostApp()
         #endif
