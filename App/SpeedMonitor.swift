@@ -125,6 +125,8 @@ import UIKit
     private let location = LocationSession()
     var canUseLocation: Bool { location.canUseLocation }
     private var sessionID = UUID()
+    // A stop supersedes voice requests still waiting for foreground activation.
+    private var stopGeneration = 0
     private var monitoringStartedAt: Date?
     @Published private(set) var starting = false
     @Published private(set) var editing = false
@@ -355,6 +357,53 @@ import UIKit
         return true
     }
 
+    private struct ShortcutFailure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    func startFromShortcut() async throws {
+        let generation = stopGeneration
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        // Siri can deliver perform() during the inactive part of a cold launch.
+        // Never create a card or start location assistance before activation.
+        while UIApplication.shared.applicationState != .active || (starting && !running) {
+            guard generation == stopGeneration else { throw CancellationError() }
+            guard ContinuousClock.now < deadline else {
+                recordRelay("快捷指令等待前台启动超时")
+                throw ShortcutFailure(message: "请解锁 iPhone，让灵动网速进入前台后重试。")
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try Task.checkCancellation()
+        guard generation == stopGeneration else { throw CancellationError() }
+        // A terminal card discovered here belongs to the previous session.
+        // Closing that session must not cancel this explicit start.
+        reconcile()
+        let startGeneration = stopGeneration
+        await start()
+        guard startGeneration == stopGeneration else { throw CancellationError() }
+        guard running else { throw ShortcutFailure(message: status) }
+        // A restored session may only have future reservations. Let any
+        // foreground maintenance already creating a replacement finish first.
+        let token = sessionID
+        while activity.map(isLive) != true && (editing || foregroundWork != nil) {
+            guard running, token == sessionID else { throw CancellationError() }
+            guard ContinuousClock.now < deadline else { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard running, token == sessionID else { throw CancellationError() }
+        if activity.map(isLive) != true, !editing, foregroundWork == nil {
+            _ = await renew(source: "快捷指令", request: nil, resettingQueue: true)
+        }
+        guard running, token == sessionID else { throw CancellationError() }
+        guard activity.map(isLive) == true else {
+            throw ShortcutFailure(message: "正在采样，网速卡尚未启动。请在灵动网速中检查实时活动。")
+        }
+        refreshLocation()
+        recordRelay("快捷指令确认监控中，当前活动 \(currentActivityID)，预约 \(pendingCount) 个")
+    }
+
     func start() async {
         guard !running, !starting, !restoreIfNeeded() else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { status = "请在设置中允许实时活动"; return }
@@ -362,9 +411,12 @@ import UIKit
         defer { starting = false }
         let old = Island.activities.filter { !isTerminal($0) }
         for target in old { _ = endActivity(target) }
-        guard await waitForEnd(old, token: sessionID) else {
+        let previousSession = sessionID
+        guard await waitForEnd(old, token: previousSession) else {
+            guard previousSession == sessionID else { return }
             status = "系统正在结束上次活动，请稍后再开启"; return
         }
+        guard previousSession == sessionID, !Task.isCancelled else { return }
         guard UIApplication.shared.applicationState == .active else { status = "请在前台开启网速"; return }
         sessionID = UUID()
         let date = Date()
@@ -1129,6 +1181,31 @@ import UIKit
 
     func stop() { finish("已停止") }
 
+    func stopFromShortcut() async -> Bool {
+        // Take a snapshot before suspending. Never end a later session that
+        // starts while ActivityKit is acknowledging this stop.
+        let reason = "已从快捷指令停止"
+        var targets: [Island] = []
+        if running {
+            targets = finish(reason)
+        } else {
+            stopGeneration += 1
+            sessionID = UUID()
+            UserDefaults.standard.removeObject(forKey: Self.sessionKey)
+            status = reason
+        }
+        // A cold-launch stop must also work with a missing saved session.
+        // No restoration, location request or new activity is needed.
+        let tracked = Set(targets.map(\.id))
+        for item in Island.activities where !isTerminal(item) && !tracked.contains(item.id) {
+            endActivity(item)
+            targets.append(item)
+        }
+        let confirmed = await waitForEnd(targets, token: sessionID)
+        recordRelay("快捷指令关闭 \(targets.count) 张活动及预约，系统确认：\(confirmed)")
+        return confirmed
+    }
+
     func stopFromIntent(sessionID requestedSession: UUID) async {
         let targets: [Island]
         if running, sessionID == requestedSession {
@@ -1151,6 +1228,7 @@ import UIKit
 
     @discardableResult private func finish(_ reason: String) -> [Island] {
         guard running else { return [] }
+        stopGeneration += 1
         let tracked = scheduled + [activity, stagingActivity].compactMap { $0 }
         let owned = Island.activities.filter { $0.attributes.sessionID == sessionID }
         var ids: Set<String> = []

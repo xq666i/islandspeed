@@ -376,6 +376,11 @@ import UIKit
                 Divider()
                 rowButton("定位权限 · \(locationLabel)") { presentedSheet = .location }
             }
+            card("快捷指令与 Siri") {
+                note("对 Siri 说「用灵动网速开始监控」或「用灵动网速关闭监控」。开始时会自动打开 App，关闭时会一并取消预约。")
+                Divider()
+                note("想只说「开始监控」？在「快捷指令」中新建同名指令，添加灵动网速的「开始监控」操作。关闭监控也可以这样设置。")
+            }
             if let version = SpeedMonitor.installedVersion {
                 note("版本 \(version.version)（构建 \(version.build)）")
                     .frame(maxWidth: .infinity, alignment: .center)

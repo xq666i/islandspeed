@@ -13,6 +13,7 @@ private func requireHostApp(_ message: String = "请打开灵动网速，由主 
 
 @available(iOS 17.0, *)
 struct StopIslandMonitorIntent: LiveActivityIntent {
+    static var isDiscoverable: Bool { false }
     static var title: LocalizedStringResource = "停止监控"
     static var description = IntentDescription("停止本次网速监控，并取消剩余的接力预约。")
     static var openAppWhenRun: Bool = false
@@ -42,6 +43,7 @@ struct StopIslandMonitorIntent: LiveActivityIntent {
 
 @available(iOS 17.0, *)
 struct RelayIslandMainIntent: LiveActivityIntent {
+    static var isDiscoverable: Bool { false }
     static var title: LocalizedStringResource = "刷新"
     static var description = IntentDescription("创建新的网速活动，保留其余预约。")
     static var openAppWhenRun: Bool = false
@@ -71,6 +73,7 @@ struct RelayIslandMainIntent: LiveActivityIntent {
 
 @available(iOS 17.0, *)
 struct ReserveOneIslandIntent: LiveActivityIntent {
+    static var isDiscoverable: Bool { false }
     static var title: LocalizedStringResource = "新增预约"
     static var description = IntentDescription("按当前网速活动的时间表补一个预约。")
     static var openAppWhenRun: Bool = false
