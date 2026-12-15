@@ -127,6 +127,7 @@ import UIKit
     private var sessionID = UUID()
     // A stop supersedes voice requests still waiting for foreground activation.
     private var stopGeneration = 0
+    private var pendingShortcutStart: Task<Void, Never>?
     private var monitoringStartedAt: Date?
     @Published private(set) var starting = false
     @Published private(set) var editing = false
@@ -362,30 +363,65 @@ import UIKit
         var errorDescription: String? { message }
     }
 
-    func startFromShortcut() async throws {
+    // A visibility rejection must not keep Siri waiting for its own dismissal.
+    // The app owns this one-shot retry. It is never saved across launches.
+    private func retryShortcutOnActivation() {
+        guard pendingShortcutStart == nil else { return }
         let generation = stopGeneration
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        // Siri can deliver perform() during the inactive part of a cold launch.
-        // Never create a card or start location assistance before activation.
-        while UIApplication.shared.applicationState != .active || (starting && !running) {
-            guard generation == stopGeneration else { throw CancellationError() }
-            guard ContinuousClock.now < deadline else {
-                recordRelay("快捷指令等待前台启动超时")
-                throw ShortcutFailure(message: "请解锁 iPhone，让灵动网速进入前台后重试。")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        recordRelay("快捷指令已交给主程序，等待前台激活")
+        pendingShortcutStart = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.pendingShortcutStart = nil } }
+            while true {
+                guard !Task.isCancelled, generation == self.stopGeneration else { return }
+                guard ContinuousClock.now < deadline else {
+                    if !self.running { self.status = "未能进入前台，请重新开始监控" }
+                    self.recordRelay("快捷指令未等到前台激活，已取消")
+                    return
+                }
+                if UIApplication.shared.applicationState == .active && !self.starting { break }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
             }
-            try await Task.sleep(for: .milliseconds(25))
+            self.pendingShortcutStart = nil
+            do { try await self.startFromShortcut() }
+            catch { self.recordRelay("快捷指令前台启动未完成：\(error.localizedDescription)") }
         }
+    }
+
+    private func cancelShortcutRetry() {
+        pendingShortcutStart?.cancel()
+        pendingShortcutStart = nil
+    }
+
+    func startFromShortcut() async throws {
         try Task.checkCancellation()
-        guard generation == stopGeneration else { throw CancellationError() }
+        let state = UIApplication.shared.applicationState
+        recordRelay("快捷指令开始，应用状态 \(state)")
+        if !running && !ActivityAuthorizationInfo().areActivitiesEnabled {
+            status = "请在设置中允许实时活动"
+            throw ShortcutFailure(message: status)
+        }
+        if state == .background || (starting && !running) || (state == .inactive && pendingShortcutStart != nil) {
+            retryShortcutOnActivation()
+            return
+        }
+        cancelShortcutRetry()
         // A terminal card discovered here belongs to the previous session.
         // Closing that session must not cancel this explicit start.
         reconcile()
         let startGeneration = stopGeneration
-        await start()
+        await start(fromShortcut: true)
         guard startGeneration == stopGeneration else { throw CancellationError() }
+        if pendingShortcutStart != nil { return }
         guard running else { throw ShortcutFailure(message: status) }
         // A restored session may only have future reservations. Let any
         // foreground maintenance already creating a replacement finish first.
+        if activity.map(isLive) != true && UIApplication.shared.applicationState != .active {
+            retryShortcutOnActivation()
+            return
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         let token = sessionID
         while activity.map(isLive) != true && (editing || foregroundWork != nil) {
             guard running, token == sessionID else { throw CancellationError() }
@@ -404,7 +440,7 @@ import UIKit
         recordRelay("快捷指令确认监控中，当前活动 \(currentActivityID)，预约 \(pendingCount) 个")
     }
 
-    func start() async {
+    func start(fromShortcut: Bool = false) async {
         guard !running, !starting, !restoreIfNeeded() else { return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { status = "请在设置中允许实时活动"; return }
         starting = true
@@ -417,7 +453,14 @@ import UIKit
             status = "系统正在结束上次活动，请稍后再开启"; return
         }
         guard previousSession == sessionID, !Task.isCancelled else { return }
-        guard UIApplication.shared.applicationState == .active else { status = "请在前台开启网速"; return }
+        let state = UIApplication.shared.applicationState
+        if state != .active {
+            guard fromShortcut else { status = "请在前台开启网速"; return }
+            guard #available(iOS 17.0, *), state == .inactive else {
+                retryShortcutOnActivation()
+                return
+            }
+        }
         sessionID = UUID()
         let date = Date()
         let initial = SpeedAttributes.ContentState(down: 0, up: 0, sampledAt: date, sampleNumber: 0,
@@ -427,7 +470,15 @@ import UIKit
             new = try Island.request(attributes: .init(sessionID: sessionID, startedAt: date,
                                                       buildIdentifier: Self.buildIdentifier, monitoringStartedAt: date),
                 content: snapshot(initial), pushType: nil)
-        } catch { status = "实时活动启动失败：\(error.localizedDescription)"; return }
+        } catch ActivityAuthorizationError.visibility where fromShortcut && state == .inactive {
+            recordRelay("Siri 浮层期间系统拒绝创建网速卡，转为激活后启动")
+            retryShortcutOnActivation()
+            return
+        } catch {
+            status = "实时活动启动失败：\(error.localizedDescription)"
+            recordRelay("实时活动启动失败：\(errorDetail(error))")
+            return
+        }
         monitoringStartedAt = date
         down = 0; up = 0; sampleCount = 0; submitCount = 0
         lastSample = nil; lastSubmit = nil; lastGap = 0; baseline = nil
@@ -445,7 +496,16 @@ import UIKit
         saveSession()
         refreshQueueStatus()
         recordRelay("开始网速监控，预约间隔 \(relayInterval) 秒")
-        if relayEnabled { await replanInForeground() }
+        if relayEnabled {
+            if UIApplication.shared.applicationState == .active {
+                await replanInForeground()
+            } else {
+                // Only the first card uses the Intent. Location and the four
+                // scheduled requests run on the normal foreground path.
+                foregroundMaintenance = .refill
+                recordRelay("快捷指令已创建网速卡，激活后补排预约")
+            }
+        }
     }
 
     private func beginSampling() {
@@ -1179,9 +1239,10 @@ import UIKit
         startForegroundWorkIfNeeded()
     }
 
-    func stop() { finish("已停止") }
+    func stop() { cancelShortcutRetry(); finish("已停止") }
 
     func stopFromShortcut() async -> Bool {
+        cancelShortcutRetry()
         // Take a snapshot before suspending. Never end a later session that
         // starts while ActivityKit is acknowledging this stop.
         let reason = "已从快捷指令停止"
@@ -1214,6 +1275,7 @@ import UIKit
             // The button may be delivered to a newly launched process. Clear
             // the stored session directly so cleanup never restarts sampling.
             if !running, savedSession?.id == requestedSession {
+                cancelShortcutRetry()
                 UserDefaults.standard.removeObject(forKey: Self.sessionKey)
                 status = "已从网速卡停止"
             }
@@ -1228,6 +1290,7 @@ import UIKit
 
     @discardableResult private func finish(_ reason: String) -> [Island] {
         guard running else { return [] }
+        cancelShortcutRetry()
         stopGeneration += 1
         let tracked = scheduled + [activity, stagingActivity].compactMap { $0 }
         let owned = Island.activities.filter { $0.attributes.sessionID == sessionID }
@@ -1267,6 +1330,7 @@ import UIKit
     func sceneChanged(_ phase: ScenePhase) {
         sceneIsActive = phase == .active
         if phase == .background {
+            cancelShortcutRetry()
             nextForegroundReplan = nil
             foregroundRelayPaused = false
             foregroundWork?.cancel()

@@ -3,6 +3,7 @@ import Foundation
 
 // Only the main app owns the sampler and the saved monitoring session.
 struct StartSpeedMonitorIntent: AppIntent {
+    static var isDiscoverable: Bool { true }
     static var title: LocalizedStringResource = "开始监控"
     static var description = IntentDescription("打开灵动网速，开始显示上传和下载网速，并按设置安排接力。")
     static var openAppWhenRun: Bool { true }
@@ -13,11 +14,16 @@ struct StartSpeedMonitorIntent: AppIntent {
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
     #endif
 
-    @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
+    @MainActor func perform() async throws -> some IntentResult {
         try await SpeedMonitor.shared.startFromShortcut()
-        return .result(dialog: "正在监控网速。")
+        return .result()
     }
 }
+
+// Keep the same shortcut identifier on iOS 16.2. On newer systems the
+// voice action can request the first card while Siri still owns input.
+@available(iOS 17.0, *)
+extension StartSpeedMonitorIntent: LiveActivityIntent {}
 
 struct StopSpeedMonitorIntent: AppIntent {
     static var title: LocalizedStringResource = "关闭监控"
