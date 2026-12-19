@@ -136,6 +136,10 @@ import UIKit
     private static let handoffGrace = Duration.milliseconds(650)
     private static let handoffContentWait = Duration.milliseconds(750)
     private var lastManualRenew: ContinuousClock.Instant?
+    private var renewalCoolingDown: Bool {
+        guard let lastManualRenew else { return false }
+        return lastManualRenew.duration(to: .now) < .seconds(Self.renewalCooldownSeconds)
+    }
     private var knownPendingLimit = RelaySchedule.capacity
     private var releasedSlotActivityID: String?
     private var scheduled: [Island] = []
@@ -654,6 +658,21 @@ import UIKit
     }
     private func isTerminal(_ item: Island) -> Bool { item.activityState == .ended || item.activityState == .dismissed }
     private func isLive(_ item: Island) -> Bool { item.activityState == .active || item.activityState == .stale }
+    private func prepareReplan(at proposed: Date) {
+        let pending = pendingAppointments
+        let reusable = pending.filter {
+            $0.attributes.buildIdentifier == Self.buildIdentifier && ending[$0.id] == nil
+        }
+        let existing = reusable.map { $0.attributes.startedAt }
+        let anchor = RelaySchedule.alignedAnchor(proposed, interval: relayInterval, existing: existing)
+        queueAnchor = anchor
+        let desired = RelaySchedule.dates(anchor: anchor, interval: relayInterval, now: proposed)
+        let obsolete = RelaySchedule.obsoleteIndices(desired: desired, existing: existing)
+        var retiring = Set(pending.map(\.id)).subtracting(reusable.map(\.id))
+        for index in obsolete { retiring.insert(reusable[index].id) }
+        retiringAppointments = retiring
+    }
+
     private func plan(for anchor: Date, pending: [Island]) -> (matched: Int, next: Date?, release: Date?) {
         let old = pending.filter { retiringAppointments.contains($0.id) }
         let new = pending.filter { !retiringAppointments.contains($0.id) }
@@ -857,15 +876,18 @@ import UIKit
     // independently, and an unconfirmed slot is never reused as if it were free.
     private func waitForEnd(_ targets: [Island], token: UUID) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        var poll = 5
         repeat {
             guard sessionID == token, !Task.isCancelled else { return false }
             if targets.allSatisfy(isTerminal) { return true }
-            do { try await Task.sleep(for: .milliseconds(25)) } catch { return false }
+            do { try await Task.sleep(for: .milliseconds(poll)) } catch { return false }
+            poll = min(25, poll + 5)
         } while ContinuousClock.now < deadline
         return sessionID == token && !Task.isCancelled && targets.allSatisfy(isTerminal)
     }
 
-    private func confirmReplacement(_ replacement: Island, token: UUID, firstContent: Snapshot? = nil) async -> Bool {
+    private func confirmReplacement(_ replacement: Island, token: UUID, firstContent: Snapshot? = nil,
+                                    foregroundReset: Bool = false) async -> Bool {
         guard running, sessionID == token, !Task.isCancelled else { return false }
         stagingActivity = replacement
         observeDismissal(of: replacement)
@@ -916,7 +938,11 @@ import UIKit
         // ActivityKit state precedes the island's presentation. Keep both
         // activities alive briefly after the replacement has a chance to render.
         if previous.map(isLive) == true {
-            let grace = UIApplication.shared.applicationState == .active ? .milliseconds(250) : Self.handoffGrace
+            // Only shorten the overlap for an active, freshly requested card
+            // inside the app. Preserve scheduled and button handoff protection.
+            let fast = foregroundReset && replacement.activityState == .active
+            let grace = UIApplication.shared.applicationState == .active
+                ? Duration.milliseconds(fast ? 50 : 250) : Self.handoffGrace
             do { try await Task.sleep(for: grace) }
             catch { return false }
         }
@@ -993,7 +1019,7 @@ import UIKit
               fromIntent || (!Task.isCancelled && UIApplication.shared.applicationState == .active) else {
             renewStatus = "\(operation)处理中或当前活动不可用"; return false
         }
-        if let lastManualRenew, lastManualRenew.duration(to: .now) < .seconds(Self.renewalCooldownSeconds) {
+        if renewalCoolingDown {
             renewStatus = "请在上次操作三秒后重试"; return false
         }
         lastManualRenew = .now
@@ -1039,7 +1065,7 @@ import UIKit
                 (new, initial) = try create()
             }
             recordRelay("\(source)\(operation)已请求新活动 \(new.id)，初始状态 \(new.activityState)")
-            guard await confirmReplacement(new, token: token),
+            guard await confirmReplacement(new, token: token, foregroundReset: resettingQueue && !fromIntent),
                   running, sessionID == token, activity?.id == old?.id,
                   old?.activityState != .dismissed, !Task.isCancelled, isLive(new),
                   (!(recoveringQueue || resettingQueue) || revision == reservationRevision) else {
@@ -1068,6 +1094,7 @@ import UIKit
             guard isCurrent(token, new.id) else { return false }
             retireOlderCards(after: new)
             if !fromIntent && canScheduleReservations {
+                if resettingQueue { prepareReplan(at: new.attributes.startedAt) }
                 _ = await editReservations(for: new, token: token, endingActivity: old)
             }
             return true
@@ -1110,6 +1137,13 @@ import UIKit
                 && !Task.isCancelled && UIApplication.shared.applicationState == .active
                 && !scheduled.contains(where: isLive)
         }
+        // Re-entry may race with end() calls started by a cancelled pass.
+        // Confirm those removals before deciding how many slots to release.
+        let inFlight = pendingAppointments.filter { ending[$0.id] != nil }
+        if !inFlight.isEmpty {
+            guard await waitForEnd(inFlight, token: token), canCreate() else { return false }
+            refreshQueueStatus()
+        }
         var old = endingActivity
         var added = 0
         var retriedLimit = false
@@ -1117,6 +1151,24 @@ import UIKit
         while added < RelaySchedule.capacity {
             guard canCreate() else { return false }
             let pending = pendingAppointments
+            if let previous = old, isTerminal(previous) { old = nil }
+            let obsolete = pending.filter { retiringAppointments.contains($0.id) }
+            let count = RelaySchedule.retirementBatchSize(pending: pending.count, obsolete: obsolete.count,
+                                                          limit: knownPendingLimit, endingCard: old != nil)
+            if count > 1 || (count == 1 && old != nil) {
+                // Release the farthest slots together, overlapping the old
+                // card's retirement. Refill before touching the nearer slots.
+                let batch = Array(obsolete.suffix(count))
+                guard batch.allSatisfy(isPending), canCreate() else { return false }
+                for item in batch { endActivity(item) }
+                var targets = batch
+                if let previous = old { targets.append(previous) }
+                guard await waitForEnd(targets, token: token), canCreate() else { return false }
+                old = nil
+                scheduled.removeAll(where: isTerminal)
+                refreshQueueStatus()
+                continue
+            }
             let planned = plan(for: current.attributes.startedAt, pending: pending)
             if let release = planned.release {
                 let candidates = pending.filter { $0.attributes.startedAt == release }
@@ -1420,6 +1472,14 @@ import UIKit
                 continue
             }
             let maintenance = foregroundMaintenance
+            let began = ContinuousClock.now
+            let token = sessionID
+            defer {
+                if running, sessionID == token, !Task.isCancelled {
+                    let elapsed = Int(began.duration(to: .now) / .milliseconds(1))
+                    recordRelay("前台排程耗时 \(elapsed) ms，待接力 \(pendingCount)，\(queueResetStatus)")
+                }
+            }
             foregroundMaintenance = nil
             if let target = foregroundRecoveryRequest {
                 if maintenance == .replan { foregroundMaintenance = .replan }
@@ -1435,8 +1495,7 @@ import UIKit
                         await resetInForeground()
                         continue
                     }
-                    queueAnchor = Date()
-                    retiringAppointments = Set(pendingAppointments.map(\.id))
+                    prepareReplan(at: Date())
                 }
                 await replanInForeground(reporting: true)
             }
@@ -1455,11 +1514,13 @@ import UIKit
         }
         guard canScheduleReservations else { return }
         let token = sessionID
-        queueAnchor = nil
-        retiringAppointments = Set(pendingAppointments.map(\.id))
         foregroundRecoveryStatus = "正在重排全部预约…"
-        if !upgrading, let current = activity,
-           Date().timeIntervalSince(current.attributes.startedAt) < Double(Self.renewalCooldownSeconds) {
+        // A rapid exit can cancel a foreground swap after freeing a slot.
+        // The anti-double-tap window protects card creation, not queue repair.
+        let freshFor = RelaySchedule.foregroundReplanInterval / .seconds(1)
+        if !upgrading, let current = activity, current.activityState == .active, !latestUpdateIsStalled,
+           renewalCoolingDown || Date().timeIntervalSince(current.attributes.startedAt) < freshFor {
+            prepareReplan(at: Date())
             await replanInForeground(reporting: true)
             return
         }

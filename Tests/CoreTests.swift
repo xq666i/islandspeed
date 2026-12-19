@@ -41,6 +41,19 @@ import Foundation
         precondition(defaultDates == [240, 480, 720, 960].map { anchor.addingTimeInterval(Double($0)) })
 
         func at(_ offset: Double) -> Date { anchor.addingTimeInterval(offset) }
+        let snapped = RelaySchedule.alignedAnchor(at(0.35), interval: 120, existing: defaultDates)
+        near(snapped.timeIntervalSince(anchor), 0)
+        precondition(RelaySchedule.alignedAnchor(at(10), interval: 240, existing: defaultDates) == at(10))
+        precondition(RelaySchedule.obsoleteIndices(desired: defaultDates, existing: defaultDates).isEmpty)
+        precondition(RelaySchedule.obsoleteIndices(desired: defaultDates,
+            existing: [at(240), at(240.01), at(480), at(820)]) == [1, 3])
+        let faster = RelaySchedule.dates(anchor: snapped, interval: 120, now: at(0.35))
+        precondition(RelaySchedule.obsoleteIndices(desired: faster, existing: defaultDates) == [2, 3])
+        precondition(RelaySchedule.retirementBatchSize(pending: 4, obsolete: 4, limit: 4, endingCard: false) == 2)
+        precondition(RelaySchedule.retirementBatchSize(pending: 3, obsolete: 3, limit: 4, endingCard: false) == 0)
+        precondition(RelaySchedule.retirementBatchSize(pending: 3, obsolete: 3, limit: 4, endingCard: true) == 1)
+        precondition(RelaySchedule.retirementBatchSize(pending: 2, obsolete: 2, limit: 2, endingCard: false) == 0)
+        precondition(RelaySchedule.retirementBatchSize(pending: 4, obsolete: 0, limit: 4, endingCard: false) == 0)
         let renewedAt = at(30)
         let now = at(35)
         let kept = RelaySchedule.plan(anchor: renewedAt, interval: 180, now: now, existing: [at(180), at(360), at(540)])
